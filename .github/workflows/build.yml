@@ -1,0 +1,114 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  xbox:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: python3 tools/components/prepare.py plan
+      - run: python3 tools/components/prepare.py xbox
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xbox-arm64
+          path: app/src/main/assets/linuxfs/usr/local/lib/droiddeck-xbox
+
+  components:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: bash tools/ci/resolve-ndk.sh
+      - run: git submodule update --init external/MaliBridge
+      - run: python3 tools/components/prepare.py plan
+      - run: python3 tools/components/prepare.py tools
+        env:
+          COMPONENTS_TO_BUILD: runtime arm64-preloads comet vkbridge
+      - name: Componentes nativos
+        run: |
+          set -euo pipefail
+          for c in arm64-preloads runtime vkbridge debian-image x86-preloads \
+                   esync pulseaudio-source directaudio audio proot; do
+            python3 tools/components/prepare.py $c
+          done
+      - name: Capas graficas
+        run: |
+          set -euo pipefail
+          bash tools/ci/install-ubuntu-packages.sh gcc-aarch64-linux-gnu libc6-dev-arm64-cross libvulkan-dev
+          D=app/src/main/assets/linuxfs
+          mkdir -p "$D/usr/local/bin" "$D/usr/local/lib/droiddeck-xclipse"
+          aarch64-linux-gnu-gcc -shared -fPIC -O2 -fvisibility=hidden -pthread \
+            -o "$D/usr/local/lib/droiddeck-xclipse/libVkLayer_droiddeck_xclipse.so" \
+            tools/linuxfs/xclipse-layer/xclipse_layer.c -ldl
+          install -m644 tools/linuxfs/xclipse-layer/VkLayer_droiddeck_xclipse.json "$D/usr/local/lib/droiddeck-xclipse/"
+          aarch64-linux-gnu-gcc -O2 -o "$D/usr/local/bin/droiddeck-glprobe" tools/venus/glprobe.c -ldl
+          bash tools/venus/build-layer.sh headers build/layer-deps
+          bash tools/venus/build-layer.sh build build/layer-deps "$D"
+          bash tools/linuxfs/lse-emu/build.sh "$D"
+          bash tools/snapshot/build.sh "$D"
+      - name: Extras
+        run: |
+          set -euo pipefail
+          for c in comet dirt-ws2 upscale-bridges fossilize lsfg-npu; do
+            python3 tools/components/prepare.py $c
+          done
+          python3 tools/quest/build-driver.py "$ANDROID_HOME/ndk/$NDK_VERSION"
+          python3 tools/components/prepare.py pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prepared-components
+          path: app/build/prepared-components.tar.gz
+
+  build:
+    needs: [xbox, components]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, submodules: recursive }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/setup-go@v5
+        with: { go-version: stable, cache: false }
+      - run: bash tools/ci/resolve-ndk.sh
+      - run: |
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+      - uses: actions/download-artifact@v4
+        with: { name: prepared-components, path: app/build }
+      - run: python3 tools/components/prepare.py unpack --tree "$(git rev-parse 'HEAD^{tree}')"
+      - name: Launchers
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+          bash tools/ubisoft-launcher/build.sh
+          bash tools/rockstar-launcher/build.sh
+          bash tools/epic-launcher/build.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: xbox-arm64
+          path: app/src/main/assets/linuxfs/usr/local/lib/droiddeck-xbox
+      - name: Packs, Syncthing y Venus
+        run: |
+          set -euo pipefail
+          python3 tools/powervr/fetch.py
+          bash tools/packs/build.sh app/build/packs
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION" tools/syncthing/build.sh app/src/main/jniLibs/arm64-v8a
+          . tools/venus/release.env
+          curl -fsSL --retry 5 -o venus.tzst "https://github.com/${VENUS_REPO}/releases/download/${VENUS_TAG}/venus.tzst"
+          echo "${VENUS_SHA256}  venus.tzst" | sha256sum -c -
+          bash tools/venus/build-layer.sh extract venus.tzst app/src/main
+      - name: Compilar APK
+        run: |
+          python3 tools/release/runtime_inputs.py record
+          ./gradlew assembleRelease --console=plain -PndkVersion="$NDK_VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Deky-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
