@@ -33,6 +33,7 @@ jobs:
             git clone -q "$2" "$1"
             git -C "$1" checkout -q "$sha"
             git -C "$1" submodule update --init --recursive
+            git update-index --add --cacheinfo "160000,$sha,$1"
           }
           traer external/MaliBridge https://github.com/ASEbrahim/MaliBridge.git
           traer tools/syncthing/syncthing-android https://github.com/researchxxl/syncthing-android
@@ -97,6 +98,7 @@ jobs:
             git clone -q "$2" "$1"
             git -C "$1" checkout -q "$sha"
             git -C "$1" submodule update --init --recursive
+            git update-index --add --cacheinfo "160000,$sha,$1"
           }
           traer external/MaliBridge https://github.com/ASEbrahim/MaliBridge.git
           traer tools/syncthing/syncthing-android https://github.com/researchxxl/syncthing-android
