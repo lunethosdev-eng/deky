@@ -1,0 +1,243 @@
+#!/usr/bin/python3
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+RELEASES = "https://api.github.com/repos/%s/releases"
+RELEASE_PAGE_SIZE = 15
+RELEASE_PAGES = 5
+NO_BUILD = 3
+SOURCES = {
+    "ge": ("GloriousEggroll/proton-ge-custom", re.compile(r"aarch64\.tar\.(gz|xz)$")),
+    "cachyos": ("CachyOS/proton-cachyos", re.compile(r"arm64\.tar\.(gz|xz)$")),
+    "droiddeck": ("Droid-Deck/DroidDeck-Proton", re.compile(r"^DroidDeck-Proton-.*aarch64\.tar\.(gz|xz)$")),
+    "bionic": ("Droid-Deck/DroidDeck-Proton", re.compile(r"^DroidDeck-Bionic-.*aarch64\.tar\.(gz|xz)$")),
+    "anticheat": ("Droid-Deck/DroidDeck-Proton", re.compile(r"^DroidDeck-Proton-.*x86_64\.tar\.(gz|xz)$")),
+}
+PRERELEASES = {"bionic"}
+USER_AGENT = "droiddeck-proton-extra"
+NEED_BYTES = 4 * 1024 * 1024 * 1024
+MIRRORS = ("https://gh-proxy.com/", "https://gh-proxy.org/",
+           "https://ghproxy.net/", "https://ghfast.top/")
+
+
+def log(*args):
+    print("droiddeck-proton-extra:", *args, flush=True)
+
+
+def fetch_json(url):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)
+
+
+def releases(repo):
+    for page in range(1, RELEASE_PAGES + 1):
+        found = fetch_json(RELEASES % repo + "?per_page=%d&page=%d" % (RELEASE_PAGE_SIZE, page))
+        yield from found
+        if len(found) < RELEASE_PAGE_SIZE:
+            return
+
+
+def pick_asset(source):
+    repo, pattern = SOURCES[source]
+    for release in releases(repo):
+        if release.get("draft") or (release.get("prerelease") and source not in PRERELEASES):
+            continue
+        assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", ())}
+        for name in sorted(assets):
+            if pattern.search(name):
+                sums = [u for n, u in assets.items()
+                        if n.startswith(name.split(".tar")[0]) and "sha512" in n]
+                return release["tag_name"], assets[name], (sums[0] if sums else None)
+    return None, None, None
+
+
+def release_asset(source, tag):
+    repo, pattern = SOURCES[source]
+    release = fetch_json(RELEASES % repo + "/tags/" + tag)
+    assets = {a["name"]: a["browser_download_url"] for a in release.get("assets", ())}
+    for name in sorted(assets):
+        if pattern.search(name):
+            sums = [u for n, u in assets.items()
+                    if n.startswith(name.split(".tar")[0]) and "sha512" in n]
+            return tag, assets[name], (sums[0] if sums else None)
+    raise SystemExit("droiddeck-proton-extra: %s has no %s asset" % (tag, source))
+
+
+def sources(url):
+    """The tarball may come through a mirror; the release metadata it was picked from may not."""
+    if not url.startswith("https://github.com/") or os.environ.get("DD_DIRECT_DOWNLOADS"):
+        return [url]
+    return [url] + [mirror + url for mirror in MIRRORS]
+
+
+def measure(url, seconds=8):
+    """Bytes per second the source actually moves, from one ranged request."""
+    result = subprocess.run(
+        ["curl", "-fsL", "--connect-timeout", "8", "--max-time", str(seconds),
+         "-r", "0-1048575", "-o", os.devnull, "-w", "%{speed_download}", url],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        return float(result.stdout.decode("utf-8", "replace").strip() or 0)
+    except ValueError:
+        return 0.0
+
+
+def ranked(url, mirrors):
+    """A tarball this size is worth measuring for: the first source to answer is not the fastest."""
+    candidates = sources(url) if mirrors else [url]
+    if len(candidates) == 1:
+        return candidates
+    rates = sorted(((measure(candidate), candidate) for candidate in candidates), reverse=True)
+    log("source %s (%d KB/s)" % (rates[0][1].split("/")[2], rates[0][0] / 1024))
+    return [candidate for _, candidate in rates]
+
+
+def download(url, path, mirrors=False):
+    """Resumable, because this is hundreds of megabytes over a phone's connection. curl is used
+    rather than urllib so a retry continues rather than starting again, and a source that stops
+    moving hands its bytes to the next one."""
+    log("downloading %s" % os.path.basename(path))
+    mirrored = False
+    for candidate in ranked(url, mirrors):
+        if candidate != url:
+            mirrored = True
+            log("source %s" % candidate.split("/")[2])
+        rc = subprocess.call([
+            "curl", "-fL", "--retry", "3", "--retry-delay", "3", "--retry-connrefused",
+            "--speed-limit", "65536", "--speed-time", "30",
+            "-C", "-", "-A", USER_AGENT, "-o", path, candidate])
+        if rc == 0:
+            log("downloaded %.0f MB" % (os.path.getsize(path) / 1048576.0))
+            return mirrored
+    raise SystemExit("droiddeck-proton-extra: download failed on every source")
+
+
+def verify(path, sums_url, required=False):
+    if not sums_url:
+        log("no checksum published; skipping verification")
+        return
+    try:
+        req = urllib.request.Request(sums_url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            want = r.read().decode("utf-8", "replace").split()[0].lower()
+    except (urllib.error.URLError, IndexError, OSError) as e:
+        if required:
+            os.unlink(path)
+            raise SystemExit("droiddeck-proton-extra: could not read the checksum (%s); "
+                             "a mirrored download is not installed unchecked" % e)
+        log("could not read the checksum (%s); skipping verification" % e)
+        return
+    h = hashlib.sha512()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(4 << 20), b""):
+            h.update(chunk)
+    if h.hexdigest() != want:
+        os.unlink(path)
+        raise SystemExit("droiddeck-proton-extra: checksum mismatch; the download was deleted")
+    log("checksum ok")
+
+
+def extract(tarball, into):
+    os.makedirs(into, exist_ok=True)
+    log("unpacking (a few minutes; nothing is shown while tar runs)")
+    rc = subprocess.call(["tar", "-xf", tarball, "-C", into])
+    if rc != 0:
+        raise SystemExit("droiddeck-proton-extra: tar failed (%d)" % rc)
+    entries = [e for e in sorted(os.listdir(into)) if not e.startswith(".")]
+    for entry in entries:
+        path = os.path.join(into, entry)
+        if os.path.isdir(path) and os.path.isfile(os.path.join(path, "toolmanifest.vdf")):
+            return path
+    if len(entries) == 1 and os.path.isdir(os.path.join(into, entries[0])):
+        return os.path.join(into, entries[0])
+    raise SystemExit("droiddeck-proton-extra: no Proton tree in the archive")
+
+
+def installed(tools):
+    out = []
+    for entry in sorted(os.listdir(tools)) if os.path.isdir(tools) else ():
+        if entry.startswith("."):
+            continue
+        if os.path.isfile(os.path.join(tools, entry, "toolmanifest.vdf")):
+            out.append(entry)
+    return out
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv:
+        raise SystemExit(__doc__ or "usage: droiddeck-proton-extra <steam root> ge|cachyos|droiddeck|bionic|anticheat|<url>")
+    steam_root = argv.pop(0)
+    tools = os.path.join(steam_root, "compatibilitytools.d")
+    os.makedirs(tools, exist_ok=True)
+
+    if not argv or argv[0] in ("--list", "-l"):
+        for name in installed(tools):
+            log("installed: %s" % name)
+        return
+
+    what = argv.pop(0)
+    tag = None
+    if argv and argv[0] in ("--tag", "-t"):
+        argv.pop(0)
+        tag = argv.pop(0) if argv else None
+
+    local = None
+    if what in SOURCES:
+        tag, url, sums = release_asset(what, tag) if tag else pick_asset(what)
+        if not url:
+            log("no build published for %s" % what)
+            raise SystemExit(NO_BUILD)
+        log("%s -> %s" % (what, tag))
+    elif what.startswith("http"):
+        url, sums = what, None
+    elif os.path.isfile(what):
+        local, url, sums = what, None, None
+        log("using %s" % what)
+    else:
+        raise SystemExit(
+            "droiddeck-proton-extra: expected %s, a URL or a tarball path, got %r" % (", ".join(SOURCES), what))
+
+    free = shutil.disk_usage(tools).free
+    if free < NEED_BYTES:
+        raise SystemExit("droiddeck-proton-extra: needs about %d GB free, has %.1f GB" % (
+            NEED_BYTES // (1024 ** 3), free / float(1024 ** 3)))
+
+    shutil.rmtree(os.path.join(tools, ".bannerlator-download"), ignore_errors=True)
+    staging = os.path.join(tools, ".droiddeck-download")
+    os.makedirs(staging, exist_ok=True)
+    if local:
+        tarball = local
+    else:
+        tarball = os.path.join(staging, os.path.basename(url.split("?")[0]))
+        mirrored = download(url, tarball, mirrors=bool(sums))
+        verify(tarball, sums, required=mirrored)
+
+    unpacked = os.path.join(staging, "unpacked")
+    shutil.rmtree(unpacked, ignore_errors=True)
+    tree = extract(tarball, unpacked)
+    name = os.path.basename(tree)
+    final = os.path.join(tools, name)
+    if os.path.exists(final):
+        shutil.rmtree(final, ignore_errors=True)
+    os.rename(tree, final)
+    if local:
+        shutil.rmtree(os.path.join(staging, "unpacked"), ignore_errors=True)
+    else:
+        shutil.rmtree(staging, ignore_errors=True)
+    log("installed %s" % name)
+
+    subprocess.call(["steam-compatibility", steam_root])
+
+
+if __name__ == "__main__":
+    main()

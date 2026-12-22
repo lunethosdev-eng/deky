@@ -1,0 +1,356 @@
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+RUN = Path(__file__).resolve().parents[1] / "linuxfs/overlay/usr/local/bin/droiddeck-appimage-run"
+KEYS = ("DROIDDECK_APP_DIR", "APPDIR", "APPIMAGE", "TU_DEBUG", "DROIDDECK_GAME_TU_DEBUG", "QT_QPA_PLATFORM", "WAYLAND_DISPLAY", "SDL_VIDEODRIVER", "XDG_SESSION_TYPE", "QT_WAYLAND_DISABLE_WINDOWDECORATION", "DISABLE_GAMESCOPE_WSI", "QTWEBENGINE_DISABLE_SANDBOX")
+QUICK = ("usr/lib/libQt6Quick.so.6", "usr/lib/libvulkan.so.1", "usr/plugins/platforms/libqwayland-generic.so")
+RUN_MODE = {"GAMESCOPE_WAYLAND_DISPLAY": "gamescope-0", "WAYLAND_DISPLAY": "gamescope-0", "DISPLAY": ":0",
+            "QT_QPA_PLATFORM": "xcb", "SDL_VIDEODRIVER": "x11", "XDG_SESSION_TYPE": "x11"}
+DESKTOP = {"WAYLAND_DISPLAY": "wayland-1", "DISPLAY": ":1", "QT_QPA_PLATFORM": "wayland;xcb",
+           "SDL_VIDEODRIVER": "wayland,x11", "XDG_SESSION_TYPE": "wayland"}
+
+
+class AppImageRunTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.dir = self.tmp / "opennow"
+        self.out = self.tmp / "env"
+        app = self.dir / "app"
+        app.mkdir(parents=True)
+        run = app / "AppRun"
+        run.write_text("#!/bin/sh\nfor k in %s; do eval \"echo $k=\\${$k-unset}\"; done > %s\n" % (" ".join(KEYS), self.out))
+        run.chmod(0o755)
+
+    def bundle(self, *paths):
+        for path in paths:
+            lib = self.dir / "app" / path
+            lib.parent.mkdir(parents=True, exist_ok=True)
+            lib.write_bytes(b"")
+
+    def launch(self, session, *args):
+        session_keys = KEYS + ("GAMESCOPE_WAYLAND_DISPLAY", "DISPLAY", "ELECTRON_RUN_AS_NODE",
+                               "DD_MALI_RENDER_STANDIN", "DD_INSIDE", "DD_DESKTOP_GPU_CHILD")
+        env = {k: v for k, v in os.environ.items() if k not in session_keys}
+        env.update(session, HOME=str(self.tmp / "home"), DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null")
+        result = subprocess.run(["bash", str(RUN), str(self.dir), *args], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stderr)
+        return dict(line.split("=", 1) for line in self.out.read_text().splitlines()), result.stdout
+
+    def test_desktop_without_the_optional_helper_clears_the_marker_and_continues(self):
+        script = (RUN.parents[4] / "desktop/droiddeck-desktop").read_text()
+        block = script.split("export DD_DESKTOP=1", 1)[1].split("sh /usr/local/bin/droiddeck-diversion-stub", 1)[0]
+        block = block.replace("/usr/local/bin/droiddeck-chromium-desktop", "./missing")
+        result = subprocess.run(["bash", "-eu", "-c", block + '\necho ready-"${DD_MALI_RENDER_STANDIN:-unset}"'],
+                                env=dict(os.environ, DD_MALI_RENDER_STANDIN="1"), cwd=self.tmp,
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "ready-unset")
+
+    def test_missing_helper_preserves_appimage_classification_and_x11_default(self):
+        local = self.tmp / RUN.name
+        shutil.copyfile(RUN, local)
+        gpu = self.tmp / "droiddeck-game-gpu"
+        gpu.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        gpu.chmod(0o755)
+        env = dict(DESKTOP, PATH="/usr/bin:/bin", DD_MALI_RENDER_STANDIN="1",
+                   HOME=str(self.tmp), DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null")
+        for browser, partial in ((False, False), (True, False), (True, True)):
+            if browser:
+                self.bundle("chrome_100_percent.pak")
+            if partial:
+                (self.tmp / "droiddeck-chromium-desktop").write_text("dd_mali_wayland_desktop() { return 0; }\n")
+            with self.subTest(browser=browser, partial=partial):
+                result = subprocess.run(["bash", str(local), str(self.dir)], capture_output=True, text=True, timeout=10,
+                                        env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual("--chromium" in result.stdout.splitlines(), browser)
+                self.assertEqual("--ozone-platform=x11" in result.stdout.splitlines(), browser)
+                self.assertNotIn("--ozone-platform=wayland", result.stdout)
+
+    def test_only_the_mali_character_device_masquerading_as_a_render_node_matches(self):
+        dev = self.tmp / "dev"
+        (dev / "dri").mkdir(parents=True)
+        mali, node = dev / "mali0", dev / "dri/renderD292"
+        cmd = ["bash", "-c", 'source "$1"; dd_mali_render_standin "$2"', "test",
+               str(RUN.with_name("droiddeck-chromium-desktop")), str(dev)]
+        mali.symlink_to("/dev/null")
+        node.symlink_to("/dev/zero")
+        self.assertEqual(1, subprocess.run(cmd).returncode)
+        node.unlink()
+        node.symlink_to("/dev/null")
+        self.assertEqual(0, subprocess.run(cmd).returncode)
+        (dev / "dri/renderD128").symlink_to("/dev/zero")
+        self.assertEqual(1, subprocess.run(cmd).returncode)
+        mali.unlink()
+        mali.touch()
+        self.assertEqual(1, subprocess.run(cmd).returncode)
+
+    def test_mali_chromium_appimage_preserves_the_wayland_socket_and_caller_arguments(self):
+        self.bundle("chrome_100_percent.pak")
+        args_file = self.tmp / "args"
+        with (self.dir / "app/AppRun").open("a") as f:
+            f.write('printf "%s\\n" "$@" > "%s"\n' % ("%s", args_file))
+        defaults = ["--ozone-platform=wayland", "--render-node-override="]
+        for args, added in [([], defaults), ([defaults[0]], defaults[1:]), (["--ozone-platform=x11"], []),
+                            (["--render-node-override=/dev/custom"], defaults[:1])]:
+            with self.subTest(args=args):
+                env, _ = self.launch(dict(DESKTOP, DD_MALI_RENDER_STANDIN="1"), *args, "file with spaces")
+                self.assertEqual("wayland-1", env["WAYLAND_DISPLAY"])
+                self.assertEqual(["--no-sandbox", *added, *args, "file with spaces"], args_file.read_text().splitlines())
+        self.launch(dict(RUN_MODE, DD_MALI_RENDER_STANDIN="1"))
+        self.assertEqual(["--no-sandbox", "--ozone-platform=x11"], args_file.read_text().splitlines())
+
+    def test_a_vulkan_qt_quick_app_draws_on_gamescope_wayland(self):
+        self.bundle(*QUICK)
+        env, log = self.launch(RUN_MODE)
+        self.assertEqual("wayland;xcb", env["QT_QPA_PLATFORM"])
+        self.assertEqual("gamescope-0", env["WAYLAND_DISPLAY"])
+        self.assertEqual("wayland", env["SDL_VIDEODRIVER"])
+        self.assertEqual("wayland", env["XDG_SESSION_TYPE"])
+        self.assertEqual("1", env["QT_WAYLAND_DISABLE_WINDOWDECORATION"])
+        self.assertEqual("1", env["DISABLE_GAMESCOPE_WSI"])
+        self.assertIn("Qt wayland (wayland;xcb)", log)
+
+    def test_a_quick_app_that_loads_vulkan_itself_is_found_by_its_binary(self):
+        self.bundle(QUICK[0], QUICK[2])
+        binary = self.dir / "app/usr/bin/opennow-qt"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b"\x7fELF\0_ZN7QWindow17setVulkanInstanceEP15QVulkanInstance\0")
+        env, _ = self.launch(RUN_MODE)
+        self.assertEqual("wayland;xcb", env["QT_QPA_PLATFORM"])
+        self.assertEqual("1", env["DISABLE_GAMESCOPE_WSI"])
+
+    def test_other_apps_stay_on_xwayland(self):
+        self.bundle("usr/lib/libQt6Widgets.so.6", "usr/lib/libvulkan.so.1", "usr/plugins/platforms/libqxcb.so")
+        env, _ = self.launch(RUN_MODE)
+        self.assertEqual("xcb", env["QT_QPA_PLATFORM"])
+        self.assertEqual("x11", env["SDL_VIDEODRIVER"])
+        self.assertEqual("unset", env["QT_WAYLAND_DISABLE_WINDOWDECORATION"])
+        self.assertEqual("unset", env["DISABLE_GAMESCOPE_WSI"])
+
+    def test_a_quick_app_without_the_wayland_plugin_stays_on_xwayland(self):
+        self.bundle(*QUICK[:2])
+        env, log = self.launch(RUN_MODE)
+        self.assertEqual("xcb", env["QT_QPA_PLATFORM"])
+        self.assertIn("stays on X11", log)
+
+    def test_the_desktop_keeps_its_decorations(self):
+        self.bundle(*QUICK)
+        env, _ = self.launch(DESKTOP)
+        self.assertEqual("wayland;xcb", env["QT_QPA_PLATFORM"])
+        self.assertEqual("wayland-1", env["WAYLAND_DISPLAY"])
+        self.assertEqual("wayland", env["SDL_VIDEODRIVER"])
+        self.assertEqual("unset", env["QT_WAYLAND_DISABLE_WINDOWDECORATION"])
+        self.assertEqual("unset", env["DISABLE_GAMESCOPE_WSI"])
+
+    def test_how_the_program_ended_is_logged(self):
+        run = self.dir / "app/AppRun"
+        run.write_text("#!/bin/sh\nexit 3\n")
+        env = {k: v for k, v in os.environ.items() if k not in KEYS}
+        env.update(RUN_MODE, HOME=str(self.tmp / "home"), DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null")
+        result = subprocess.run(["bash", str(RUN), str(self.dir)], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(3, result.returncode)
+        self.assertIn("exited with status 3", result.stdout)
+        run.write_text("#!/bin/sh\nkill -SEGV $$\n")
+        result = subprocess.run(["bash", str(RUN), str(self.dir)], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(139, result.returncode)
+        self.assertIn("ended by signal 11 (SEGV)", result.stdout)
+
+    def test_a_failed_program_shows_the_log_it_wrote(self):
+        home = self.tmp / "home"
+        old = home / ".local/share/emulator/log/old.log"
+        old.parent.mkdir(parents=True)
+        old.write_text("from an earlier run\n")
+        os.utime(old, (1, 1))
+        (self.dir / "app/AppRun").write_text(
+            "#!/bin/sh\nmkdir -p \"$HOME/.local/share/emulator/log\"\n"
+            "printf 'Assertion failed: vulkan device\\n\\345\\001\\n' > \"$HOME/.local/share/emulator/log/emulator_log.txt\"\n"
+            "kill -ILL $$\n")
+        env = {k: v for k, v in os.environ.items() if k not in KEYS}
+        env.update(RUN_MODE, HOME=str(home), DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null")
+        result = subprocess.run(["bash", str(RUN), str(self.dir)], env=env, capture_output=True, text=True, timeout=30)
+        self.assertIn("ended by signal 4 (ILL)", result.stdout)
+        self.assertIn("end of %s" % (home / ".local/share/emulator/log/emulator_log.txt"), result.stdout)
+        self.assertIn("Assertion failed: vulkan device", result.stdout)
+        self.assertNotIn("from an earlier run", result.stdout)
+        (self.dir / "app/AppRun").write_text("#!/bin/sh\necho again > \"$HOME/.local/share/emulator/log/emulator_log.txt\"\n")
+        result = subprocess.run(["bash", str(RUN), str(self.dir)], env=env, capture_output=True, text=True, timeout=30)
+        self.assertNotIn("end of", result.stdout)
+
+    def test_the_per_app_choice_wins(self):
+        self.bundle(*QUICK)
+        (self.dir / "qt").write_text("xcb\n")
+        env, log = self.launch(DESKTOP)
+        self.assertEqual("xcb", env["QT_QPA_PLATFORM"])
+        self.assertIn("Qt xcb (xcb)", log)
+        (self.dir / "qt").write_text("wayland\n")
+        (self.dir / "app/usr/lib/libQt6Quick.so.6").unlink()
+        env, _ = self.launch(RUN_MODE)
+        self.assertEqual("wayland;xcb", env["QT_QPA_PLATFORM"])
+
+
+    def test_a_web_engine_app_starts_as_root_in_either_session(self):
+        for session in (RUN_MODE, DESKTOP):
+            env, _ = self.launch(session)
+            self.assertEqual("1", env["QTWEBENGINE_DISABLE_SANDBOX"])
+
+    def test_wait_loop_waits_for_background_app_without_forking_readlink(self):
+        sleep_bin = shutil.which("sleep")
+        if not sleep_bin:
+            self.skipTest("sleep binary unavailable")
+        bg = self.dir / "app/bg-sleep"
+        shutil.copyfile(sleep_bin, bg)
+        bg.chmod(0o755)
+        marker = self.tmp / "bg-done"
+        (self.dir / "app/AppRun").write_text(
+            f"#!/bin/sh\n( {bg} 3 && : > {marker} ) >/dev/null 2>&1 &\nexit 7\n"
+        )
+        shim_dir = self.tmp / "shims"
+        shim_dir.mkdir()
+        readlink_log = self.tmp / "readlink.calls"
+        real_readlink = shutil.which("readlink")
+        shim = shim_dir / "readlink"
+        shim.write_text(f"#!/bin/sh\necho x >> {readlink_log}\nexec {real_readlink} \"$@\"\n")
+        shim.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k not in KEYS}
+        env.update(
+            RUN_MODE,
+            HOME=str(self.tmp / "home"),
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null",
+            PATH=f"{shim_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        )
+        result = subprocess.run(["bash", str(RUN), str(self.dir)], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(7, result.returncode, result.stderr)
+        self.assertTrue(marker.exists(), "wrapper exited before background app finished")
+        self.assertFalse(readlink_log.exists(), "python3 wait loop must not fork external readlink")
+
+        # When python3 fails to start (exit 1-127), fall back to the Bash wait loop
+        marker.unlink()
+        py_shim = shim_dir / "python3"
+        py_shim.write_text("#!/bin/sh\nexit 1\n")
+        py_shim.chmod(0o755)
+        fallback = subprocess.run(["bash", str(RUN), str(self.dir)], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(7, fallback.returncode, fallback.stderr)
+        self.assertTrue(marker.exists(), "bash fallback exited before background app finished")
+        self.assertTrue(readlink_log.exists(), "bash fallback should have run when python3 failed")
+
+    def test_wait_loop_matches_direct_fex_cmdline_cwd_and_sibling_handoff(self):
+        script_run = RUN.with_name("droiddeck-script-run")
+        for script_path in (RUN, script_run):
+            with self.subTest(script=script_path.name):
+                src = script_path.read_text()
+                py_body = src.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+                fake_proc = self.tmp / f"proc-{script_path.name}"
+                fake_proc.mkdir()
+                app_root = self.tmp / f"app-{script_path.name}"
+                app_root.mkdir()
+                (app_root / "sub").mkdir()
+
+                def add_proc(pid, exe, cmdline=None, cwd=None):
+                    p = fake_proc / str(pid)
+                    p.mkdir()
+                    (p / "exe").symlink_to(exe)
+                    if cmdline is not None:
+                        (p / "cmdline").write_bytes(cmdline)
+                    if cwd is not None:
+                        (p / "cwd").symlink_to(cwd)
+
+                add_proc(100, "/usr/bin/unrelated")
+                add_proc(101, f"{app_root}/bin/game")
+                add_proc(102, "/usr/bin/FEXInterpreter", b"/usr/bin/FEXInterpreter\0" + os.fsencode(f"{app_root}/bin/x86game") + b"\0\xffbad\0")
+                add_proc(103, "/usr/bin/FEX", b"/usr/bin/FEX\0/other/bin\0", cwd=str(app_root / "sub"))
+                add_proc(104, "/usr/bin/FEX", b"/usr/bin/FEX\0/other/bin\0", cwd=str(app_root))
+                add_proc(105, "/usr/bin/FEX", b"/usr/bin/FEX\0/other/bin\0", cwd=f"{app_root}-sibling")
+
+                # Execute the extracted waiter against fake_proc: remove the matched PID across ticks to verify
+                # fast-path reuse and sibling handoff across direct exe, FEX cmdline, and FEX cwd matches.
+                driver = (
+                    "import os, shutil, sys, time\n"
+                    "scandirs = 0\n"
+                    "sleeps = 0\n"
+                    "seen = set()\n"
+                    "real_scandir = os.scandir\n"
+                    "def counting_scandir(p):\n"
+                    "    global scandirs\n"
+                    "    if p == sys.argv[3]:\n"
+                    "        scandirs += 1\n"
+                    "    return real_scandir(p)\n"
+                    "os.scandir = counting_scandir\n"
+                    "def fake_sleep(_):\n"
+                    "    global sleeps\n"
+                    "    sleeps += 1\n"
+                    "    seen.add(last)\n"
+                    "    # Keep first matched PID alive for one extra tick to confirm O(1) fast-path skips os.scandir\n"
+                    "    if sleeps == 1:\n"
+                    "        return\n"
+                    "    shutil.rmtree(os.path.join(sys.argv[3], last), ignore_errors=True)\n"
+                    "time.sleep = fake_sleep\n"
+                    + py_body.replace('proc = "/proc"', 'proc = sys.argv[3]')
+                    + "\nprint(f'sleeps={sleeps} scandirs={scandirs} seen={sorted(seen)}')\n"
+                )
+                done = subprocess.run(
+                    ["python3", "-c", driver, str(app_root), "999999", str(fake_proc)],
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(0, done.returncode, done.stderr)
+                self.assertEqual("sleeps=5 scandirs=5 seen=['101', '102', '103', '104']", done.stdout.strip())
+
+    def test_a_program_drops_the_sessions_sysmem_like_a_steam_game(self):
+        env, _ = self.launch(dict(RUN_MODE, TU_DEBUG="sysmem", DROIDDECK_GAME_TU_DEBUG=""))
+        self.assertEqual("unset", env["TU_DEBUG"])
+        self.assertEqual("unset", env["DROIDDECK_GAME_TU_DEBUG"])
+
+    def test_a_program_gets_the_game_driver_setting(self):
+        env, _ = self.launch(dict(RUN_MODE, TU_DEBUG="sysmem", DROIDDECK_GAME_TU_DEBUG="gmem"))
+        self.assertEqual("gmem", env["TU_DEBUG"])
+
+    def test_a_chromium_app_keeps_the_session_setting(self):
+        self.bundle("chrome_100_percent.pak")
+        env, _ = self.launch(dict(RUN_MODE, TU_DEBUG="sysmem", DROIDDECK_GAME_TU_DEBUG=""))
+        self.assertEqual("sysmem", env["TU_DEBUG"])
+
+    def test_without_the_game_setting_the_session_value_stays(self):
+        env, _ = self.launch(dict(RUN_MODE, TU_DEBUG="sysmem"))
+        self.assertEqual("sysmem", env["TU_DEBUG"])
+
+    def test_an_arm64_app_uses_the_sessions_gl_libraries(self):
+        (self.dir / "arch").write_text("arm64")
+        self.bundle("usr/lib/libGLESv2.so.2", "usr/lib/libEGL.so.1", "usr/lib/libglfw.so.3", "usr/lib/libGLESv2.so.2.1.0")
+        _, log = self.launch(RUN_MODE)
+        lib = self.dir / "app/usr/lib"
+        self.assertEqual(["libGLESv2.so.2.1.0", "libglfw.so.3"], sorted(p.name for p in lib.iterdir()))
+        self.assertEqual(["libEGL.so.1", "libGLESv2.so.2"], sorted(p.name for p in (self.dir / "bundled-gl/usr/lib").iterdir()))
+        self.assertIn("the session's libGLESv2.so.2 replaces the bundled one", log)
+        _, log = self.launch(RUN_MODE)
+        self.assertNotIn("replaces the bundled one", log)
+
+    def test_other_architectures_keep_their_gl_libraries(self):
+        (self.dir / "arch").write_text("x86_64")
+        (self.dir / "fex").write_text("off")
+        self.bundle("usr/lib/libGLESv2.so.2")
+        self.launch(RUN_MODE)
+        self.assertTrue((self.dir / "app/usr/lib/libGLESv2.so.2").exists())
+        self.assertFalse((self.dir / "bundled-gl").exists())
+
+    def test_exports_droiddeck_app_dir_and_unsets_appimage(self):
+        env, _ = self.launch(dict(RUN_MODE, APPIMAGE="/tmp/old.AppImage"))
+        self.assertEqual(str(self.dir), env["DROIDDECK_APP_DIR"])
+        self.assertEqual(str(self.dir / "app"), env["APPDIR"])
+        self.assertEqual("unset", env["APPIMAGE"])
+
+        run_env = {k: v for k, v in os.environ.items() if k not in KEYS + ("GAMESCOPE_WAYLAND_DISPLAY", "DISPLAY")}
+        run_env.update(RUN_MODE, HOME=str(self.tmp / "home"), DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null")
+        result = subprocess.run(["bash", str(RUN), str(self.dir) + "/"], env=run_env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(0, result.returncode, result.stderr)
+        trailing = dict(line.split("=", 1) for line in self.out.read_text().splitlines())
+        self.assertEqual(str(self.dir), trailing["DROIDDECK_APP_DIR"])
+        self.assertEqual(str(self.dir / "app"), trailing["APPDIR"])
+
+
+if __name__ == "__main__":
+    unittest.main()
