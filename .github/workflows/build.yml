@@ -23,7 +23,19 @@ jobs:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
       - run: bash tools/ci/resolve-ndk.sh
-      - run: git submodule update --init external/MaliBridge
+      - name: Traer submodulos
+        run: |
+          set -euo pipefail
+          git clone -q --no-checkout --depth 1 https://github.com/Droid-Deck/DroidDeck /tmp/up
+          traer() {
+            sha=$(git -C /tmp/up ls-tree HEAD "$1" | awk '{print $3}')
+            rm -rf "$1"
+            git clone -q "$2" "$1"
+            git -C "$1" checkout -q "$sha"
+            git -C "$1" submodule update --init --recursive
+          }
+          traer external/MaliBridge https://github.com/ASEbrahim/MaliBridge.git
+          traer tools/syncthing/syncthing-android https://github.com/researchxxl/syncthing-android
       - run: python3 tools/components/prepare.py plan
       - run: python3 tools/components/prepare.py tools
         env:
@@ -68,13 +80,26 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0, submodules: recursive }
+        with: { fetch-depth: 0 }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '17' }
       - uses: gradle/actions/setup-gradle@v4
       - uses: actions/setup-go@v5
         with: { go-version: stable, cache: false }
       - run: bash tools/ci/resolve-ndk.sh
+      - name: Traer submodulos
+        run: |
+          set -euo pipefail
+          git clone -q --no-checkout --depth 1 https://github.com/Droid-Deck/DroidDeck /tmp/up
+          traer() {
+            sha=$(git -C /tmp/up ls-tree HEAD "$1" | awk '{print $3}')
+            rm -rf "$1"
+            git clone -q "$2" "$1"
+            git -C "$1" checkout -q "$sha"
+            git -C "$1" submodule update --init --recursive
+          }
+          traer external/MaliBridge https://github.com/ASEbrahim/MaliBridge.git
+          traer tools/syncthing/syncthing-android https://github.com/researchxxl/syncthing-android
       - run: |
           rustup target add aarch64-linux-android
           cargo install cargo-ndk --locked
@@ -98,7 +123,7 @@ jobs:
           set -euo pipefail
           python3 tools/powervr/fetch.py
           bash tools/packs/build.sh app/build/packs
-          NDK="$ANDROID_HOME/ndk/$NDK_VERSION" tools/syncthing/build.sh app/src/main/jniLibs/arm64-v8a
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION" bash tools/syncthing/build.sh app/src/main/jniLibs/arm64-v8a
           . tools/venus/release.env
           curl -fsSL --retry 5 -o venus.tzst "https://github.com/${VENUS_REPO}/releases/download/${VENUS_TAG}/venus.tzst"
           echo "${VENUS_SHA256}  venus.tzst" | sha256sum -c -
@@ -106,7 +131,7 @@ jobs:
       - name: Compilar APK
         run: |
           python3 tools/release/runtime_inputs.py record
-          ./gradlew assembleRelease --console=plain -PndkVersion="$NDK_VERSION"
+          bash gradlew assembleRelease --console=plain -PndkVersion="$NDK_VERSION"
       - uses: actions/upload-artifact@v4
         with:
           name: Deky-apk
