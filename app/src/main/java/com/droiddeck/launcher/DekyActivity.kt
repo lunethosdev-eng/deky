@@ -113,14 +113,14 @@ class DekyActivity : ComponentActivity() {
                                         uri?.let { contentResolver.openInputStream(it)?.use { i -> wall.outputStream().use { o -> i.copyTo(o) } } }
                                         wallVersion = wall.lastModified()
                                     }
-                                    Box(Modifier.fillMaxSize().onGloballyPositioned { origin = it.positionInRoot() }.dekyBackdrop(backdrop)) {
-                                    if (wallVersion > 0) key(wallVersion) {
-                                        AsyncImage(wall, null, Modifier.fillMaxSize(), alpha = .4f, contentScale = ContentScale.Crop)
-                                    }
                                     var menu by remember { mutableStateOf(false) }
                                     var store by remember { mutableStateOf(false) }
                                     val backdrop = rememberGraphicsLayer()
                                     var origin by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+                                    Box(Modifier.fillMaxSize().onGloballyPositioned { origin = it.positionInRoot() }.dekyBackdrop(backdrop)) {
+                                    if (wallVersion > 0) key(wallVersion) {
+                                        AsyncImage(wall, null, Modifier.fillMaxSize(), alpha = .4f, contentScale = ContentScale.Crop)
+                                    }
                                     Column(Modifier.fillMaxSize()) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Avatar(name, photo, photoVersion, 48) { menu = !menu }
