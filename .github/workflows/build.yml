@@ -128,3 +128,29 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-mingw-w64-x86-64 gcc-mingw-w64-i686
+          bash tools/ubisoft-launcher/build.sh
+          bash tools/rockstar-launcher/build.sh
+          bash tools/epic-launcher/build.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: xbox-arm64
+          path: app/src/main/assets/linuxfs/usr/local/lib/droiddeck-xbox
+      - name: Packs, Syncthing y Venus
+        run: |
+          set -euo pipefail
+          python3 tools/powervr/fetch.py
+          bash tools/packs/build.sh app/build/packs
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION" bash tools/syncthing/build.sh app/src/main/jniLibs/arm64-v8a
+          . tools/venus/release.env
+          curl -fsSL --retry 5 -o venus.tzst "https://github.com/${VENUS_REPO}/releases/download/${VENUS_TAG}/venus.tzst"
+          echo "${VENUS_SHA256}  venus.tzst" | sha256sum -c -
+          bash tools/venus/build-layer.sh extract venus.tzst app/src/main
+      - name: Compilar APK
+        run: |
+          python3 tools/release/runtime_inputs.py record
+          bash gradlew assembleRelease --console=plain -PndkVersion="$NDK_VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Deky-apk
+          path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
